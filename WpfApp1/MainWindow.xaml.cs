@@ -1,336 +1,608 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Linq;
+using System;
+using System.Globalization;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Win32;
+using SimplexMethodRoseApp.Models;
 
-namespace WpfApp1
+namespace SimplexMethodRoseApp
 {
     public partial class MainWindow : Window
     {
-        private int _rows = 3;
-        private int _cols = 4;
-        private readonly List<List<TextBox>> _cells = new List<List<TextBox>>();
+        private SimplexProblem _currentProblem;
+        private SimplexResult _lastResult;
+
+        private TextBox[] _objBoxes;
+        private TextBox[,] _matrixBoxes;
+        private ComboBox[] _signCombos;
+        private TextBox[] _rhsBoxes;
 
         public MainWindow()
         {
             InitializeComponent();
-            BuildMatrix();
+            LoadProblemToUi(SimplexProblem.CreateDefaultVariant());
         }
 
-        private void BuildMatrix()
+        private void LoadProblemToUi(SimplexProblem p)
         {
-            MatrixGrid.Children.Clear();
-            MatrixGrid.RowDefinitions.Clear();
-            MatrixGrid.ColumnDefinitions.Clear();
-            _cells.Clear();
+            _currentProblem = p;
+            _lastResult = null;
+            ResultCard.Visibility = Visibility.Collapsed;
+            ResultSummaryCard.Visibility = Visibility.Collapsed;
 
-            MatrixGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            for (int j = 0; j < _cols; j++)
-                MatrixGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(70) });
-            MatrixGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(80) });
+            VarsCountBox.Text = p.VariablesCount.ToString();
+            ConsCountBox.Text = p.ConstraintsCount.ToString();
+            GoalCombo.SelectedIndex = p.IsMaximize ? 0 : 1;
+            IntegerCheckBox.IsChecked = p.RequireInteger;
 
-            MatrixGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            for (int i = 0; i < _rows; i++)
-                MatrixGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(32) });
-            MatrixGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(32) });
+            BuildInputUi(p);
+        }
 
-            var corner = new TextBlock { Text = "A \\ B", FontWeight = FontWeights.Bold, Margin = new Thickness(6) };
-            Grid.SetRow(corner, 0); Grid.SetColumn(corner, 0);
-            MatrixGrid.Children.Add(corner);
+        private void BuildInputUi(SimplexProblem p)
+        {
+            int n = p.VariablesCount;
+            int m = p.ConstraintsCount;
+            var cellStyle = (Style)FindResource("CellTextBox");
 
-            for (int j = 0; j < _cols; j++)
+            _objBoxes = new TextBox[n];
+            _matrixBoxes = new TextBox[m, n];
+            _signCombos = new ComboBox[m];
+            _rhsBoxes = new TextBox[m];
+
+            var navGrid = new TextBox[m + 1, n + 1];
+
+            // 1. Целевая функция
+            ObjectivePanel.Children.Clear();
+            ObjectivePanel.Children.Add(new TextBlock
             {
-                var tb = new TextBlock
+                Text = "F(x) =",
+                FontSize = 14.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#831843")),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0)
+            });
+
+            for (int j = 0; j < n; j++)
+            {
+                if (j > 0)
                 {
-                    Text = $"B{j + 1}",
-                    FontWeight = FontWeights.Bold,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
+                    ObjectivePanel.Children.Add(new TextBlock
+                    {
+                        Text = "+",
+                        FontSize = 14,
+                        Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#8C6588")),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(4, 0, 4, 0)
+                    });
+                }
+
+                var tb = new TextBox
+                {
+                    Style = cellStyle,
+                    Text = p.Objective[j].ToString("0.####", CultureInfo.InvariantCulture)
                 };
-                Grid.SetRow(tb, 0); Grid.SetColumn(tb, j + 1);
-                MatrixGrid.Children.Add(tb);
-            }
-            var supplyHeader = new TextBlock
-            {
-                Text = "Запасы",
-                FontWeight = FontWeights.Bold,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            Grid.SetRow(supplyHeader, 0); Grid.SetColumn(supplyHeader, _cols + 1);
-            MatrixGrid.Children.Add(supplyHeader);
+                AttachNav(tb, navGrid, 0, j);
+                _objBoxes[j] = tb;
+                navGrid[0, j] = tb;
+                ObjectivePanel.Children.Add(tb);
 
-            for (int i = 0; i < _rows; i++)
-            {
-                var rowLabel = new TextBlock
+                ObjectivePanel.Children.Add(new TextBlock
                 {
-                    Text = $"A{i + 1}",
-                    FontWeight = FontWeights.Bold,
+                    Text = $"x{j + 1}",
+                    FontSize = 13.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#7E22CE")),
                     VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(6, 0, 6, 0)
-                };
-                Grid.SetRow(rowLabel, i + 1); Grid.SetColumn(rowLabel, 0);
-                MatrixGrid.Children.Add(rowLabel);
+                    Margin = new Thickness(3, 0, 6, 0)
+                });
+            }
 
-                var rowCells = new List<TextBox>();
-                for (int j = 0; j < _cols; j++)
+            // 2. Таблица ограничений
+            ConstraintsGrid.Children.Clear();
+            ConstraintsGrid.RowDefinitions.Clear();
+            ConstraintsGrid.ColumnDefinitions.Clear();
+
+            for (int i = 0; i < m + 1; i++)
+                ConstraintsGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            for (int j = 0; j < n + 3; j++)
+                ConstraintsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            AddHeaderCell(ConstraintsGrid, "Ограничение", 0, 0, "#FDF2F8", "#831843");
+            for (int j = 0; j < n; j++)
+                AddHeaderCell(ConstraintsGrid, $"x{j + 1}", 0, j + 1, "#FDF2F8", "#831843");
+            AddHeaderCell(ConstraintsGrid, "Знак", 0, n + 1, "#FDF2F8", "#831843");
+            AddHeaderCell(ConstraintsGrid, "Правая часть (b)", 0, n + 2, "#F3E8FF", "#7E22CE");
+
+            for (int i = 0; i < m; i++)
+            {
+                AddHeaderCell(ConstraintsGrid, $"({i + 1})", i + 1, 0, "#FDF2F8", "#831843");
+
+                for (int j = 0; j < n; j++)
                 {
                     var tb = new TextBox
                     {
-                        Margin = new Thickness(2),
-                        VerticalContentAlignment = VerticalAlignment.Center,
-                        TextAlignment = TextAlignment.Center
+                        Style = cellStyle,
+                        Text = p.Matrix[i, j].ToString("0.####", CultureInfo.InvariantCulture)
                     };
-                    Grid.SetRow(tb, i + 1); Grid.SetColumn(tb, j + 1);
-                    MatrixGrid.Children.Add(tb);
-                    rowCells.Add(tb);
+                    AttachNav(tb, navGrid, i + 1, j);
+                    Grid.SetRow(tb, i + 1);
+                    Grid.SetColumn(tb, j + 1);
+                    ConstraintsGrid.Children.Add(tb);
+                    _matrixBoxes[i, j] = tb;
+                    navGrid[i + 1, j] = tb;
                 }
-                var supplyBox = new TextBox
+
+                var cb = new ComboBox
                 {
-                    Margin = new Thickness(2),
-                    VerticalContentAlignment = VerticalAlignment.Center,
-                    TextAlignment = TextAlignment.Center,
-                    Background = new SolidColorBrush(Color.FromRgb(0xE3, 0xF2, 0xFD))
+                    Width = 58,
+                    Height = 34,
+                    Margin = new Thickness(4, 2.5, 4, 2.5),
+                    FontSize = 13.5,
+                    HorizontalContentAlignment = HorizontalAlignment.Center,
+                    VerticalContentAlignment = VerticalAlignment.Center
                 };
-                Grid.SetRow(supplyBox, i + 1); Grid.SetColumn(supplyBox, _cols + 1);
-                MatrixGrid.Children.Add(supplyBox);
-                rowCells.Add(supplyBox);
-                _cells.Add(rowCells);
-            }
+                cb.Items.Add("≤");
+                cb.Items.Add("≥");
+                cb.Items.Add("=");
+                cb.SelectedIndex = p.Signs[i] == ConstraintSign.GreaterOrEqual ? 1 : (p.Signs[i] == ConstraintSign.Equal ? 2 : 0);
+                Grid.SetRow(cb, i + 1);
+                Grid.SetColumn(cb, n + 1);
+                ConstraintsGrid.Children.Add(cb);
+                _signCombos[i] = cb;
 
-            var demandLabel = new TextBlock
-            {
-                Text = "Потребности",
-                FontWeight = FontWeights.Bold,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(6, 0, 6, 0)
-            };
-            Grid.SetRow(demandLabel, _rows + 1); Grid.SetColumn(demandLabel, 0);
-            MatrixGrid.Children.Add(demandLabel);
-
-            var demandRow = new List<TextBox>();
-            for (int j = 0; j < _cols; j++)
-            {
-                var tb = new TextBox
+                var bTb = new TextBox
                 {
-                    Margin = new Thickness(2),
-                    VerticalContentAlignment = VerticalAlignment.Center,
-                    TextAlignment = TextAlignment.Center,
-                    Background = new SolidColorBrush(Color.FromRgb(0xE8, 0xF5, 0xE9))
+                    Style = cellStyle,
+                    Width = 76,
+                    Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FAF5FF")),
+                    BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#E9D5FF")),
+                    Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#581C87")),
+                    FontWeight = FontWeights.SemiBold,
+                    Text = p.Rhs[i].ToString("0.####", CultureInfo.InvariantCulture)
                 };
-                Grid.SetRow(tb, _rows + 1); Grid.SetColumn(tb, j + 1);
-                MatrixGrid.Children.Add(tb);
-                demandRow.Add(tb);
+                AttachNav(bTb, navGrid, i + 1, n);
+                Grid.SetRow(bTb, i + 1);
+                Grid.SetColumn(bTb, n + 2);
+                ConstraintsGrid.Children.Add(bTb);
+                _rhsBoxes[i] = bTb;
+                navGrid[i + 1, n] = bTb;
             }
-            _cells.Add(demandRow);
+
+            UpdateNonNegText(n);
         }
 
-        private List<List<string>> Snapshot()
+        private void UpdateNonNegText(int n)
         {
-            var snap = new List<List<string>>();
-            foreach (var row in _cells)
-            {
-                var r = new List<string>();
-                foreach (var tb in row) r.Add(tb.Text);
-                snap.Add(r);
-            }
-            return snap;
+            string varsList = n <= 4
+                ? string.Join(", ", BuildVarNames(n))
+                : $"x1, x2, ..., x{n}";
+            bool isInt = IntegerCheckBox != null && IntegerCheckBox.IsChecked == true;
+            NonNegText.Text = isInt
+                ? $"Условия на переменные: {varsList} ≥ 0, целые"
+                : $"Условие неотрицательности: {varsList} ≥ 0";
         }
 
-        private void RestoreFromSnapshot(List<List<string>> snap)
+        private void IntegerCheckBox_Changed(object sender, RoutedEventArgs e)
         {
-            for (int i = 0; i < _cells.Count; i++)
+            if (_objBoxes != null) UpdateNonNegText(_objBoxes.Length);
+        }
+
+        private static string[] BuildVarNames(int n)
+        {
+            var arr = new string[n];
+            for (int j = 0; j < n; j++) arr[j] = $"x{j + 1}";
+            return arr;
+        }
+
+        private static void AttachNav(TextBox tb, TextBox[,] navGrid, int r, int c)
+        {
+            tb.GotKeyboardFocus += (s, e) => tb.SelectAll();
+            tb.PreviewMouseLeftButtonDown += (s, e) =>
             {
-                for (int j = 0; j < _cells[i].Count; j++)
+                if (!tb.IsKeyboardFocusWithin)
                 {
-                    if (i < snap.Count && j < snap[i].Count)
-                        _cells[i][j].Text = snap[i][j];
+                    e.Handled = true;
+                    tb.Focus();
                 }
-            }
-        }
-
-        private void BtnAddRow_Click(object sender, RoutedEventArgs e)
-        {
-            var snap = Snapshot();
-            _rows++;
-            BuildMatrix();
-            RestoreFromSnapshot(snap);
-        }
-
-        private void BtnRemoveRow_Click(object sender, RoutedEventArgs e)
-        {
-            if (_rows <= 1) return;
-            var snap = Snapshot();
-            _rows--;
-            BuildMatrix();
-            RestoreFromSnapshot(snap);
-        }
-
-        private void BtnAddCol_Click(object sender, RoutedEventArgs e)
-        {
-            var snap = Snapshot();
-            _cols++;
-            BuildMatrix();
-            RestoreFromSnapshot(snap);
-        }
-
-        private void BtnRemoveCol_Click(object sender, RoutedEventArgs e)
-        {
-            if (_cols <= 1) return;
-            var snap = Snapshot();
-            _cols--;
-            BuildMatrix();
-            RestoreFromSnapshot(snap);
-        }
-
-        private void BtnClear_Click(object sender, RoutedEventArgs e)
-        {
-            foreach (var row in _cells)
-                foreach (var tb in row)
-                    tb.Text = "";
-            TxtResult.Text = "Нажмите «Решить» для построения плана...";
-        }
-
-        private void BtnSample_Click(object sender, RoutedEventArgs e)
-        {
-            _rows = 3; _cols = 4;
-            BuildMatrix();
-            double[,] costs =
-            {
-                { 4, 3, 5, 6 },
-                { 7, 2, 4, 5 },
-                { 3, 8, 6, 9 }
             };
-            double[] supply = { 80, 60, 100 };
-            double[] demand = { 50, 70, 60, 60 };
-
-            for (int i = 0; i < _rows; i++)
+            tb.PreviewKeyDown += (s, e) =>
             {
-                for (int j = 0; j < _cols; j++)
-                    _cells[i][j].Text = costs[i, j].ToString();
-                _cells[i][_cols].Text = supply[i].ToString();
-            }
-            for (int j = 0; j < _cols; j++)
-                _cells[_rows][j].Text = demand[j].ToString();
+                int maxR = navGrid.GetLength(0) - 1;
+                int maxC = navGrid.GetLength(1) - 1;
+                int nr = r, nc = c;
+
+                if (e.Key == Key.Up) nr--;
+                else if (e.Key == Key.Down || e.Key == Key.Enter) nr++;
+                else if (e.Key == Key.Left) nc--;
+                else if (e.Key == Key.Right) nc++;
+                else return;
+
+                if (nr >= 0 && nr <= maxR && nc >= 0 && nc <= maxC && navGrid[nr, nc] != null)
+                {
+                    navGrid[nr, nc].Focus();
+                    e.Handled = true;
+                }
+            };
         }
 
-        private void BtnSolve_Click(object sender, RoutedEventArgs e)
+        private bool TryReadProblemFromUi(out SimplexProblem problem)
         {
-            try
+            int n = _objBoxes.Length;
+            int m = _rhsBoxes.Length;
+            var obj = new double[n];
+            var matrix = new double[m, n];
+            var signs = new ConstraintSign[m];
+            var rhs = new double[m];
+
+            for (int j = 0; j < n; j++)
             {
-                double[,] costs = new double[_rows, _cols];
-                double[] supply = new double[_rows];
-                double[] demand = new double[_cols];
-
-                for (int i = 0; i < _rows; i++)
+                if (!TryParseSigned(_objBoxes[j].Text, out obj[j]))
                 {
-                    for (int j = 0; j < _cols; j++)
-                    {
-                        if (!int.TryParse(_cells[i][j].Text.Trim(), out int c) || c < 0)
-                            throw new Exception($"Некорректный тариф в клетке A{i + 1},B{j + 1}.");
-                        costs[i, j] = c;
-                    }
-                    if (!int.TryParse(_cells[i][_cols].Text.Trim(), out int s) || s < 0)
-                        throw new Exception($"Некорректный запас у поставщика A{i + 1}.");
-                    supply[i] = s;
+                    problem = null;
+                    return false;
                 }
-                for (int j = 0; j < _cols; j++)
-                {
-                    if (!int.TryParse(_cells[_rows][j].Text.Trim(), out int d) || d < 0)
-                        throw new Exception($"Некорректная потребность у потребителя B{j + 1}.");
-                    demand[j] = d;
-                }
-
-                int method = CmbMethod.SelectedIndex;
-                var result = TransportSolver.Solve(costs, supply, demand, method);
-                TxtResult.Text = FormatResult(result, method);
             }
-            catch (Exception ex)
-            {
-                MessageBox.Show(ex.Message, "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning);
-            }
-        }
 
-        private string FormatResult(SolutionResult r, int method)
-        {
-            var sb = new System.Text.StringBuilder();
-            string[] names = { "Метод северо-западного угла", "Метод минимальных элементов", "Метод потенциалов" };
-            sb.AppendLine($"=== {names[method]} ===");
-            sb.AppendLine(r.Log);
-            sb.AppendLine();
-
-            int m = r.Supply.Length, n = r.Demand.Length;
-            sb.AppendLine("План (x_ij):");
-            sb.Append("     ");
-            for (int j = 0; j < n; j++) sb.Append($"B{j + 1,8}");
-            sb.AppendLine("   Запас");
             for (int i = 0; i < m; i++)
             {
-                sb.Append($"A{i + 1,-3} ");
-                for (int j = 0; j < n; j++) sb.Append($"{r.Plan[i, j],8:0.##}");
-                sb.AppendLine($"{r.Supply[i],8:0.##}");
+                for (int j = 0; j < n; j++)
+                {
+                    if (!TryParseSigned(_matrixBoxes[i, j].Text, out matrix[i, j]))
+                    {
+                        problem = null;
+                        return false;
+                    }
+                }
+                if (!TryParseSigned(_rhsBoxes[i].Text, out rhs[i]))
+                {
+                    problem = null;
+                    return false;
+                }
+                int idx = _signCombos[i].SelectedIndex;
+                signs[i] = idx == 1 ? ConstraintSign.GreaterOrEqual : (idx == 2 ? ConstraintSign.Equal : ConstraintSign.LessOrEqual);
             }
-            sb.Append("Потр.");
-            for (int j = 0; j < n; j++) sb.Append($"{r.Demand[j],8:0.##}");
-            sb.AppendLine();
-            sb.AppendLine();
-            sb.AppendLine($"Суммарная стоимость: {r.TotalCost:0.##}");
-            return sb.ToString();
-        }
 
-        private void BtnExportExcel_Click(object sender, RoutedEventArgs e)
-        {
-            var dlg = new SaveFileDialog { Filter = "CSV (*.csv)|*.csv", FileName = "transport.csv" };
-            if (dlg.ShowDialog() != true) return;
-
-            var sb = new System.Text.StringBuilder();
-            for (int i = 0; i < _rows; i++)
+            problem = new SimplexProblem
             {
-                var parts = new List<string>();
-                for (int j = 0; j < _cols; j++) parts.Add(_cells[i][j].Text);
-                parts.Add(_cells[i][_cols].Text);
-                sb.AppendLine(string.Join(";", parts));
-            }
-            var demandParts = new List<string>();
-            for (int j = 0; j < _cols; j++) demandParts.Add(_cells[_rows][j].Text);
-            sb.AppendLine(string.Join(";", demandParts));
-
-            System.IO.File.WriteAllText(dlg.FileName, sb.ToString(), System.Text.Encoding.UTF8);
-            MessageBox.Show("Сохранено.", "Готово");
+                VariablesCount = n,
+                ConstraintsCount = m,
+                IsMaximize = GoalCombo.SelectedIndex == 0,
+                RequireInteger = IntegerCheckBox.IsChecked == true,
+                Objective = obj,
+                Matrix = matrix,
+                Signs = signs,
+                Rhs = rhs
+            };
+            _currentProblem = problem;
+            return true;
         }
 
-        private void BtnImportExcel_Click(object sender, RoutedEventArgs e)
+        private static bool TryParseSigned(string text, out double val)
         {
-            var dlg = new OpenFileDialog { Filter = "CSV (*.csv)|*.csv" };
+            text = (text ?? string.Empty).Trim().Replace(',', '.');
+            return double.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out val)
+                && !double.IsNaN(val) && !double.IsInfinity(val);
+        }
+
+        private void Resize_Click(object sender, RoutedEventArgs e)
+        {
+            if (!int.TryParse(VarsCountBox.Text, out int newN) || !int.TryParse(ConsCountBox.Text, out int newM)
+                || newN < 1 || newN > 15 || newM < 1 || newM > 15)
+            {
+                MessageBox.Show("Введите количество переменных и ограничений от 1 до 15.", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            SimplexProblem oldP;
+            TryReadProblemFromUi(out oldP);
+            if (oldP == null) oldP = _currentProblem;
+
+            var next = SimplexProblem.CreateEmpty(newN, newM, GoalCombo.SelectedIndex == 0, IntegerCheckBox.IsChecked == true);
+            if (oldP != null)
+            {
+                for (int j = 0; j < Math.Min(newN, oldP.VariablesCount); j++)
+                    next.Objective[j] = oldP.Objective[j];
+
+                for (int i = 0; i < Math.Min(newM, oldP.ConstraintsCount); i++)
+                {
+                    next.Signs[i] = oldP.Signs[i];
+                    next.Rhs[i] = oldP.Rhs[i];
+                    for (int j = 0; j < Math.Min(newN, oldP.VariablesCount); j++)
+                        next.Matrix[i, j] = oldP.Matrix[i, j];
+                }
+            }
+
+            LoadProblemToUi(next);
+        }
+
+        private void LoadDefaultVariant_Click(object sender, RoutedEventArgs e)
+        {
+            var v = SimplexProblem.CreateDefaultVariant();
+            v.RequireInteger = IntegerCheckBox != null && IntegerCheckBox.IsChecked == true;
+            LoadProblemToUi(v);
+        }
+
+        private void Clear_Click(object sender, RoutedEventArgs e)
+        {
+            int n = _objBoxes != null ? _objBoxes.Length : 3;
+            int m = _rhsBoxes != null ? _rhsBoxes.Length : 4;
+            LoadProblemToUi(SimplexProblem.CreateEmpty(n, m, GoalCombo.SelectedIndex == 0, IntegerCheckBox.IsChecked == true));
+        }
+
+        private void Solve_Click(object sender, RoutedEventArgs e)
+        {
+            if (!TryReadProblemFromUi(out var problem))
+            {
+                MessageBox.Show("Проверьте корректность введённых чисел.", "Ошибка ввода", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            _lastResult = SimplexSolver.Solve(problem);
+            RenderResult(problem, _lastResult);
+        }
+
+        private void RenderResult(SimplexProblem p, SimplexResult r)
+        {
+            ResultCard.Visibility = Visibility.Visible;
+            ResultSummaryCard.Visibility = Visibility.Visible;
+            StatusText.Text = r.Message;
+            SolutionCardsPanel.Children.Clear();
+            CheckGrid.Children.Clear();
+            CheckGrid.RowDefinitions.Clear();
+            CheckGrid.ColumnDefinitions.Clear();
+            StepsPanel.Children.Clear();
+
+            if (r.Status == SimplexStatus.Optimal && r.Solution != null)
+            {
+                ObjectiveValueText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#9D174D"));
+                ObjectiveValueText.Text = $"F* = {r.ObjectiveValue:0.####}";
+
+                for (int j = 0; j < r.Solution.Length; j++)
+                {
+                    var card = new Border
+                    {
+                        Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FDF2F8")),
+                        BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F472B6")),
+                        BorderThickness = new Thickness(1.2),
+                        CornerRadius = new CornerRadius(12),
+                        Padding = new Thickness(16, 9, 16, 9),
+                        Margin = new Thickness(0, 0, 10, 10)
+                    };
+                    var sp = new StackPanel();
+                    sp.Children.Add(new TextBlock
+                    {
+                        Text = $"x{j + 1}",
+                        FontSize = 11.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#8C6588")),
+                        HorizontalAlignment = HorizontalAlignment.Center
+                    });
+                    sp.Children.Add(new TextBlock
+                    {
+                        Text = r.Solution[j].ToString("0.####", CultureInfo.InvariantCulture),
+                        FontSize = 16,
+                        FontWeight = FontWeights.Bold,
+                        Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#9D174D")),
+                        HorizontalAlignment = HorizontalAlignment.Center
+                    });
+                    card.Child = sp;
+                    SolutionCardsPanel.Children.Add(card);
+                }
+
+                CheckSection.Visibility = Visibility.Visible;
+                for (int i = 0; i < p.ConstraintsCount + 1; i++)
+                    CheckGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                for (int c = 0; c < 5; c++)
+                    CheckGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                AddHeaderCell(CheckGrid, "Ограничение", 0, 0, "#FDF2F8", "#831843");
+                AddHeaderCell(CheckGrid, "Левая часть", 0, 1, "#FDF2F8", "#831843");
+                AddHeaderCell(CheckGrid, "Знак", 0, 2, "#FDF2F8", "#831843");
+                AddHeaderCell(CheckGrid, "Правая часть", 0, 3, "#F3E8FF", "#7E22CE");
+                AddHeaderCell(CheckGrid, "Остаток / Запас", 0, 4, "#F3E8FF", "#7E22CE");
+
+                for (int i = 0; i < p.ConstraintsCount; i++)
+                {
+                    double lhs = 0;
+                    for (int j = 0; j < p.VariablesCount; j++) lhs += p.Matrix[i, j] * r.Solution[j];
+                    double diff = Math.Abs(p.Rhs[i] - lhs);
+
+                    AddDataCell(CheckGrid, $"({i + 1})", i + 1, 0, false);
+                    AddDataCell(CheckGrid, lhs.ToString("0.####", CultureInfo.InvariantCulture), i + 1, 1, false);
+                    AddDataCell(CheckGrid, SimplexProblem.SignToDisplay(p.Signs[i]), i + 1, 2, false);
+                    AddDataCell(CheckGrid, p.Rhs[i].ToString("0.####", CultureInfo.InvariantCulture), i + 1, 3, false);
+                    AddDataCell(CheckGrid, diff < 1e-6 ? "0 (активно)" : diff.ToString("0.####", CultureInfo.InvariantCulture), i + 1, 4, diff < 1e-6);
+                }
+            }
+            else
+            {
+                ObjectiveValueText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#BE123C"));
+                ObjectiveValueText.Text = r.Status == SimplexStatus.Infeasible ? "Нет решений" : "Не ограничена";
+                CheckSection.Visibility = Visibility.Collapsed;
+            }
+
+            if (r.Steps != null)
+            {
+                foreach (var step in r.Steps)
+                {
+                    StepsPanel.Children.Add(new TextBlock
+                    {
+                        Text = step.Title,
+                        FontSize = 12.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#7E22CE")),
+                        Margin = new Thickness(0, 10, 0, 6)
+                    });
+
+                    var sv = new ScrollViewer
+                    {
+                        HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                        VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
+                    };
+                    var tblGrid = new Grid();
+                    int rows = step.Tableau.GetLength(0);
+                    int cols = step.Tableau.GetLength(1);
+
+                    for (int i = 0; i <= rows; i++) tblGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                    for (int j = 0; j <= cols; j++) tblGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    AddHeaderCell(tblGrid, "Базис", 0, 0, "#FDF2F8", "#831843");
+                    for (int j = 0; j < cols; j++)
+                        AddHeaderCell(tblGrid, step.ColumnNames[j], 0, j + 1, "#FDF2F8", "#831843");
+
+                    for (int i = 0; i < rows; i++)
+                    {
+                        AddHeaderCell(tblGrid, step.RowBasisNames[i], i + 1, 0, i == rows - 1 ? "#F3E8FF" : "#FAF5FF", i == rows - 1 ? "#6B21A8" : "#831843");
+                        for (int j = 0; j < cols; j++)
+                        {
+                            bool isPivot = (i == step.PivotRow && j == step.PivotCol);
+                            AddDataCell(tblGrid, step.Tableau[i, j].ToString("0.###", CultureInfo.InvariantCulture), i + 1, j + 1, isPivot);
+                        }
+                    }
+
+                    sv.Content = tblGrid;
+                    StepsPanel.Children.Add(sv);
+                }
+            }
+        }
+
+        private void LoadFile_Click(object sender, RoutedEventArgs e)
+        {
+            var dlg = new OpenFileDialog
+            {
+                Title = "Загрузить задачу ЗЛП из файла",
+                Filter = "Текстовые файлы (*.txt)|*.txt|Все файлы (*.*)|*.*"
+            };
             if (dlg.ShowDialog() != true) return;
 
             try
             {
-                var lines = System.IO.File.ReadAllLines(dlg.FileName)
-                    .Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
-                int newRows = lines.Count - 1;
-                int newCols = lines[0].Split(';').Length - 1;
-                _rows = newRows; _cols = newCols;
-                BuildMatrix();
-
-                for (int i = 0; i < newRows; i++)
-                {
-                    var p = lines[i].Split(';');
-                    for (int j = 0; j < newCols; j++) _cells[i][j].Text = p[j];
-                    _cells[i][_cols].Text = p[newCols];
-                }
-                var dp = lines[newRows].Split(';');
-                for (int j = 0; j < newCols; j++) _cells[_rows][j].Text = dp[j];
-                MessageBox.Show("Загружено.", "Готово");
+                var loaded = FileService.LoadProblemFromTxt(dlg.FileName);
+                LoadProblemToUi(loaded);
+                MessageBox.Show($"Задача успешно загружена ({loaded.VariablesCount} перем., {loaded.ConstraintsCount} огр.).",
+                    "Загрузка из файла", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Ошибка загрузки: " + ex.Message);
+                MessageBox.Show($"Ошибка чтения файла:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+        }
+
+        private void SaveProblem_Click(object sender, RoutedEventArgs e)
+        {
+            if (!TryReadProblemFromUi(out var problem))
+            {
+                MessageBox.Show("Проверьте корректность чисел перед сохранением.", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            var dlg = new SaveFileDialog
+            {
+                Title = "Сохранить исходную задачу в файл",
+                Filter = "Текстовые файлы (*.txt)|*.txt",
+                DefaultExt = ".txt",
+                FileName = $"ЗЛП_{problem.VariablesCount}x{problem.ConstraintsCount}.txt"
+            };
+            if (dlg.ShowDialog() != true) return;
+
+            try
+            {
+                FileService.SaveProblemToTxt(dlg.FileName, problem);
+                MessageBox.Show($"Задача сохранена:\n{dlg.FileName}", "Сохранение", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Не удалось сохранить файл:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private void ExportSolution_Click(object sender, RoutedEventArgs e)
+        {
+            if (_lastResult == null || _currentProblem == null)
+            {
+                MessageBox.Show("Сначала выполните расчёт (кнопка «✦ Найти решение»).", "Экспорт решения", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            var dlg = new SaveFileDialog
+            {
+                Title = "Выгрузить решение в файл",
+                Filter = "Файлы Excel (*.xlsx)|*.xlsx|Текстовый отчёт (*.txt)|*.txt",
+                DefaultExt = ".xlsx",
+                FileName = $"Решение_Симплекс_{DateTime.Now:yyyyMMdd_HHmm}.xlsx"
+            };
+            if (dlg.ShowDialog() != true) return;
+
+            try
+            {
+                string ext = Path.GetExtension(dlg.FileName).ToLowerInvariant();
+                if (ext == ".txt")
+                    FileService.ExportSolutionToTxt(dlg.FileName, _currentProblem, _lastResult);
+                else
+                    FileService.ExportSolutionToXlsx(dlg.FileName, _currentProblem, _lastResult);
+
+                MessageBox.Show($"Решение успешно выгружено:\n{dlg.FileName}", "Экспорт решения", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Ошибка экспорта:\n{ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private static void AddHeaderCell(Grid grid, string text, int row, int col, string bgHex, string fgHex)
+        {
+            var border = new Border
+            {
+                Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(bgHex)),
+                BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F5D0E6")),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Margin = new Thickness(2.5),
+                Padding = new Thickness(10, 6, 10, 6),
+                MinWidth = 62
+            };
+            border.Child = new TextBlock
+            {
+                Text = text,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(fgHex)),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetRow(border, row);
+            Grid.SetColumn(border, col);
+            grid.Children.Add(border);
+        }
+
+        private static void AddDataCell(Grid grid, string text, int row, int col, bool highlight)
+        {
+            var border = new Border
+            {
+                Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString(highlight ? "#FCE7F3" : "#FFFDFE")),
+                BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(highlight ? "#F472B6" : "#F3E2EC")),
+                BorderThickness = new Thickness(highlight ? 1.5 : 1),
+                CornerRadius = new CornerRadius(10),
+                Margin = new Thickness(2.5),
+                Padding = new Thickness(10, 5, 10, 5),
+                MinWidth = 62
+            };
+            border.Child = new TextBlock
+            {
+                Text = text,
+                FontSize = 12.5,
+                FontWeight = highlight ? FontWeights.Bold : FontWeights.Normal,
+                Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(highlight ? "#9D174D" : "#3D1D3B")),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetRow(border, row);
+            Grid.SetColumn(border, col);
+            grid.Children.Add(border);
         }
     }
 }
